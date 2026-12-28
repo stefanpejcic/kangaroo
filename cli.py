@@ -52,6 +52,7 @@ def _validate_text_field(value: str, field: str, max_len: int = 255) -> str:
 SCRIPT_DIR = Path(__file__).resolve().parent
 KANGAROO_KEY = Path("/etc/ssh/kangaroo_key_id_rsa")
 SERVERS_CONF = SCRIPT_DIR / "jump_servers.conf"
+USERS_FILE = SCRIPT_DIR / "server" / "users"
 TOKEN_FILE = SCRIPT_DIR / ".kangaroo_token"
 MASTER_PORT_FILE = SCRIPT_DIR / ".kangaroo_master_port"
 KANGAROO_TLS_KEY  = Path("/etc/ssh/kangaroo_tls_key.pem")
@@ -125,7 +126,7 @@ def parse_ssh_config(path: str | Path) -> dict[str, dict[str, str]]:
 # ---------------------------------------------------------------------------
 
 def get_ssh_users() -> list[dict]:
-    """Return info about system users (uid > 1000, login shell) with SSH configs."""
+    """Return info about system users (uid >= 1000, login shell) with SSH configs."""
     users: list[dict] = []
 
     try:
@@ -135,7 +136,7 @@ def get_ssh_users() -> list[dict]:
         return users
 
     for entry in passwd_entries:
-        if entry.pw_uid <= 1000:
+        if entry.pw_uid < 1000:
             continue
         shell = entry.pw_shell
         if any(s in shell for s in ("nologin", "false")):
@@ -172,7 +173,7 @@ def find_user(username: str, users: list[dict]) -> dict | None:
 # ---------------------------------------------------------------------------
 
 def remove_host_block(config_path: str | Path, server_name: str) -> tuple[bool, str | None]:
-    """Remove all Host blocks that include *server_name* from the given config file."""
+    """Remove all Host blocks that include *server_name*, with their description line."""
     config_path = Path(config_path)
     if not config_path.is_file():
         return False, f"Config file not found: {config_path}"
@@ -180,20 +181,44 @@ def remove_host_block(config_path: str | Path, server_name: str) -> tuple[bool, 
     try:
         lines = config_path.read_text().splitlines(keepends=True)
         new_lines: list[str] = []
+        pending: list[str] = []  # description of the next Host, kept or dropped with it
         skip_block = False
+        removed = False
 
         for line in lines:
             stripped = line.strip()
+            if stripped.startswith("# Description:"):
+                new_lines.extend(pending)
+                pending = [line]
+                skip_block = False
+                continue
             if stripped.lower().startswith("host "):
-                block_hosts = stripped[5:].split()
-                skip_block = server_name in block_hosts
+                skip_block = server_name in stripped[5:].split()
+                removed = removed or skip_block
+                if skip_block:
+                    pending = []
             if not skip_block:
+                new_lines.extend(pending)
+                pending = []
                 new_lines.append(line)
 
+        new_lines.extend(pending)
+        if not removed:
+            return False, f"'{server_name}' not found"
         config_path.write_text("".join(new_lines))
         return True, None
     except OSError as exc:
         return False, str(exc)
+
+
+def forget_server(server_name: str) -> None:
+    """Drop *server_name* from jump_servers.conf once no user has it any more."""
+    if not SERVERS_CONF.is_file() or any(server_name in u["hosts"] for u in get_ssh_users()):
+        return
+    lines = SERVERS_CONF.read_text().splitlines(keepends=True)
+    kept = [line for line in lines if line.split()[:1] != [server_name]]
+    if kept != lines:
+        SERVERS_CONF.write_text("".join(kept))
 
 
 def append_host_block(config_path: Path, uid: int, gid: int, entry: str) -> None:
@@ -295,7 +320,7 @@ def get_cert_pin(cert_path: Path) -> str:
 
     der_bytes = subprocess.run(
         ["openssl", "pkey", "-pubin", "-outform", "DER"],
-        input=pubkey_pem, capture_output=True, check=True,
+        input=pubkey_pem.encode(), capture_output=True, check=True,
     ).stdout
 
     return base64.b64encode(hashlib.sha256(der_bytes).digest()).decode()
@@ -417,6 +442,18 @@ def all_system_users() -> list[str]:
     ]
 
 
+def default_users() -> list[str]:
+    """Users who get servers registered through the API.
+
+    Names from server/users (one per line) if that file exists, otherwise everyone who
+    already has at least one server, or all users when nobody has any yet.
+    """
+    if USERS_FILE.is_file():
+        lines = (line.strip() for line in USERS_FILE.read_text().splitlines())
+        return [line for line in lines if line and not line.startswith("#")]
+    return [u["username"] for u in get_ssh_users() if u["hosts"]] or all_system_users()
+
+
 # ---------------------------------------------------------------------------
 # Flask application (lazy import)
 # ---------------------------------------------------------------------------
@@ -501,12 +538,13 @@ def build_flask_app(master_port: int, configured_master_ip: str = "", cert_pin: 
         if not name or not ip:
             return jsonify({"error": "hostname and ip are required"}), 400
 
-		# prevent duplicates
+        # prevent duplicates; a server that no user has any more can be added again
+        in_use = {host for user in get_ssh_users() for host in user["hosts"]}
         if SERVERS_CONF.exists():
             with open(SERVERS_CONF) as f:
                 for line in f:
                     parts = line.strip().split()
-                    if len(parts) < 2:
+                    if len(parts) < 2 or parts[0] not in in_use:
                         continue
                     existing_name, existing_ip = parts[0], parts[1]
                     if existing_name == name:
@@ -515,8 +553,7 @@ def build_flask_app(master_port: int, configured_master_ip: str = "", cert_pin: 
                         return jsonify({"error": f"IP '{ip}' already registered under '{existing_name}'"}), 409
 
         private_key = ensure_kangaroo_key()
-        target_users = "stefan,radovan,duka,filip,lazar,nikola,petar"
-        users = [u.strip() for u in target_users.split(",")] #all_system_users()
+        users = default_users()
 
         try:
             configure_users_for_server(name, ip, ssh_port, description, users, private_key)
@@ -560,7 +597,7 @@ echo "SSH port : $SSH_PORT"
 # ----------------------------------------------------------------
 echo "Fetching master public key..."
 mkdir -p ~/.ssh
-curl -fsSL --pinnedpubkey "sha256//{cert_pin}" "https://${{MASTER_IP}}:${{MASTER_PORT}}/key?token=${{TOKEN}}" >> ~/.ssh/authorized_keys
+curl -fsSLk --pinnedpubkey "sha256//{cert_pin}" "https://${{MASTER_IP}}:${{MASTER_PORT}}/key?token=${{TOKEN}}" >> ~/.ssh/authorized_keys
 sort -u ~/.ssh/authorized_keys -o ~/.ssh/authorized_keys
 chmod 600 ~/.ssh/authorized_keys
 echo "Public key added."
@@ -625,7 +662,7 @@ echo "kangaroo user provisioned."
 # 4. Notify master
 # ----------------------------------------------------------------
 echo "Notifying master..."
-curl -fsSL --pinnedpubkey "sha256//{cert_pin}" -X POST \\
+curl -fsSLk --pinnedpubkey "sha256//{cert_pin}" -X POST \\
      -H "Content-Type: application/json" \\
      -d "{{\\\"token\\\":\\\"$TOKEN\\\",\\\"hostname\\\":\\\"$HOSTNAME_VAL\\\",\\\"description\\\":\\\"$HOSTNAME_VAL\\\",\\\"ip\\\":\\\"$IP_VAL\\\",\\\"ssh_port\\\":$SSH_PORT}}" \\
      "https://${{MASTER_IP}}:${{MASTER_PORT}}/connect"
@@ -752,6 +789,7 @@ def cmd_delete_server(username: str, server_name: str) -> None:
 
     ok, err = remove_host_block(config_path, server_name)
     if ok:
+        forget_server(server_name)
         click.echo(f"Removed '{server_name}' from '{username}' SSH config.")
     else:
         click.echo(f"Failed: {err}")
@@ -765,9 +803,9 @@ def cmd_delete_server_all(server_name: str) -> None:
     """Delete SERVER_NAME from all users' SSH configs."""
     removed_any = False
     for user in get_ssh_users():
-        config_path = Path(user["home"]) / ".ssh" / "config"
-        if not config_path.is_file():
+        if server_name not in user["hosts"]:
             continue
+        config_path = Path(user["home"]) / ".ssh" / "config"
         ok, err = remove_host_block(config_path, server_name)
         if ok:
             click.echo(f"Removed '{server_name}' from '{user['username']}'.")
@@ -775,6 +813,7 @@ def cmd_delete_server_all(server_name: str) -> None:
         else:
             click.echo(f"Failed for '{user['username']}': {err}")
 
+    forget_server(server_name)
     if not removed_any:
         click.echo(f"No SSH config entries found for '{server_name}'.")
 
@@ -899,7 +938,7 @@ def cmd_connect(port: int, ip: str) -> None:
     click.echo("\n🦘 Kangaroo — Slave Registration\n")
     click.echo("Run this command on the slave machine:\n")
     click.echo(
-        f"  curl -fsSL --pinnedpubkey 'sha256//{cert_pin}' "
+        f"  curl -fsSLk --pinnedpubkey 'sha256//{cert_pin}' "
         f"'https://{ip}:{port}/download?token={token}' | bash\n"
     )
 

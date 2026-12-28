@@ -15,10 +15,9 @@
 DEBUG=0
 dbg() { [ "$DEBUG" = "1" ] && echo "DEBUG: $*" >&2; }
 
-since=$(date -d today +%s)
-until=$(date -d tomorrow +%s)
-
-command -v fzf >/dev/null || { echo "fzf not installed."; exit 1; }
+for cmd in fzf tlog-play python3; do
+    command -v "$cmd" >/dev/null || { echo "$cmd not installed."; exit 1; }
+done
 
 
 SPEED=2
@@ -39,18 +38,26 @@ done
 
 
 
-menu_file=/tmp/tlog_menu.tsv
-> "$menu_file"
+menu_file=$(mktemp) || exit 1
+trap 'rm -f "$menu_file"' EXIT
 
-while IFS=$'\t' read -r u rec ts cmdline; do
-    t=$(date -d "@$((ts/1000000))" +%H:%M:%S)
-    server=$(echo "$cmdline" | grep -oP '[\w.-]+\.(rs|com|net|org)\b' | tail -1)
-    printf "%s\t%s\t%s\t%s\n" "$rec" "$t" "$u" "${server:-local}" >> "$menu_file"
-done < /tmp/tlog_index_raw.tsv
+# one line per session from the last 24h: recording, time, user, server
+journalctl -q -t tlog-rec-session TLOG_ID=1 --since "-24 hours" -o json \
+    --output-fields=TLOG_REC,TLOG_USER,_CMDLINE --no-pager | python3 -c '
+import json, sys, time
+for line in sys.stdin:
+    d = json.loads(line)
+    words = str(d.get("_CMDLINE", "")).replace("\"", " ").split()
+    server = words[-1] if any(w.endswith("/ssh") for w in words) else "unknown"
+    when = time.strftime("%m-%d %H:%M:%S", time.localtime(int(d["__REALTIME_TIMESTAMP"]) / 1e6))
+    print(d["TLOG_REC"], when, d["TLOG_USER"], server, sep="\t")
+' > "$menu_file"
+
+[ -s "$menu_file" ] || { echo "No recorded sessions in the last 24 hours."; exit 0; }
 
 sort -t$'\t' -k3,3 -k2,2 -o "$menu_file" "$menu_file"
 
-dbg "Menu lines: $(wc -l < /tmp/tlog_menu.tsv)"
+dbg "Menu lines: $(wc -l < "$menu_file")"
 
 while true; do
 

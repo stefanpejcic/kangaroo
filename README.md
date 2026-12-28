@@ -2,6 +2,8 @@
 
 A lightweight, open-source SSH Jumpserver for internal management.
 
+![Server menu that users see after login](screenshots/menu.png)
+
 <details>
   <summary><b>TL;DR</b></summary>
   <p>Restricts shells on both the Master and the Slave nodes to ensure non-root users can only perform "jump" actions from Master to Slaves.</p>
@@ -72,6 +74,7 @@ Commands:
   ```bash
   kangaroo servers
   ```
+  <img src="screenshots/servers.png" alt="Output of kangaroo servers" width="480">
 
 - View server information:
   ```bash
@@ -102,6 +105,8 @@ Commands:
   kangaroo delete-server-all [SERVER_NAME]
   ```
 
+- Servers that register themselves (`kangaroo connect`) are added for every user who already has at least one server. To choose the users yourself, list them in `server/users`, one per line.
+
 ### Logs
 
 View SSH login logs:
@@ -118,6 +123,8 @@ View SSH login logs:
 - List recordings for user 'stefan': `journalctl _UID=$(id -u stefan) --since today -t tlog-rec-session`
 - View a recording ID: '814b22f52288410f9e1801d123f75aac-cc1-7c18': `tlog-play --reader=journal -M "TLOG_REC=814b22f52288410f9e1801d123f75aac-cc1-7c18"`
 - Interactive summary of sessions per user in last 24h and replay: `bash server/usage.sh`
+
+  <img src="screenshots/recordings.png" alt="Choosing a recorded session to replay" width="480">
 
 ----
 
